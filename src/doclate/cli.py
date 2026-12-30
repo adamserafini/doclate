@@ -8,7 +8,13 @@ import sys
 from pathlib import Path
 
 from doclate import __version__
-from doclate.config import DEFAULT_DPI, DEFAULT_MODEL, DEFAULT_TARGET_LANG, RunConfig
+from doclate.config import (
+    DEFAULT_CONCURRENCY,
+    DEFAULT_DPI,
+    DEFAULT_MODEL,
+    DEFAULT_TARGET_LANG,
+    RunConfig,
+)
 from doclate.pipeline import run_pipeline
 
 
@@ -37,6 +43,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Subset of 1-indexed pages to translate (e.g. '1-5' or '1,3,10-12').",
     )
     parser.add_argument(
+        "--refresh-pages",
+        type=str,
+        default=None,
+        help=(
+            "Subset of 1-indexed pages to regenerate ignoring cache while reusing cached "
+            "artifacts for all other pages (e.g. '1,15' or '40-42')."
+        ),
+    )
+    parser.add_argument(
         "--source-lang",
         type=str,
         default=None,
@@ -59,6 +74,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_DPI,
         help=f"Render resolution for source page images sent to Gemini (default: {DEFAULT_DPI}).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Number of pages to translate concurrently (default: {DEFAULT_CONCURRENCY}).",
     )
     parser.add_argument(
         "--glossary",
@@ -92,15 +113,19 @@ def parse_args(argv: list[str] | None = None) -> RunConfig:
 
     if args.dpi <= 0:
         parser.error("--dpi must be a positive integer.")
+    if args.concurrency <= 0:
+        parser.error("--concurrency must be a positive integer.")
 
     return RunConfig(
         input_pdf=args.input_pdf,
         output_pdf=args.output_pdf,
         pages=args.pages,
+        refresh_pages=args.refresh_pages,
         source_lang=args.source_lang,
         target_lang=args.target_lang,
         model=args.model,
         dpi=args.dpi,
+        concurrency=args.concurrency,
         glossary_path=args.glossary,
         no_cache=args.no_cache,
         verbose=args.verbose,
@@ -115,6 +140,15 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if config.verbose else logging.INFO,
         format="%(levelname)s: %(message)s",
     )
+    if not config.verbose:
+        for noisy_logger in (
+            "weasyprint",
+            "weasyprint.progress",
+            "fontTools",
+            "httpx",
+            "google_genai.models",
+        ):
+            logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
     try:
         result = run_pipeline(config)

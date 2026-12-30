@@ -7,9 +7,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_MODEL = os.environ.get("DOCLATE_MODEL", "gemini-2.5-flash")
+DEFAULT_MODEL = os.environ.get("DOCLATE_MODEL", "gemini-4-neon")
 DEFAULT_TARGET_LANG = "en"
 DEFAULT_DPI = 200
+DEFAULT_CONCURRENCY = 5
 MAX_REFIT_ATTEMPTS = 3
 
 
@@ -20,10 +21,12 @@ class RunConfig:
     input_pdf: Path
     output_pdf: Path
     pages: str | None = None
+    refresh_pages: str | None = None
     source_lang: str | None = None
     target_lang: str = DEFAULT_TARGET_LANG
     model: str = DEFAULT_MODEL
     dpi: int = DEFAULT_DPI
+    concurrency: int = DEFAULT_CONCURRENCY
     glossary_path: Path | None = None
     no_cache: bool = False
     verbose: bool = False

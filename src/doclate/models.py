@@ -80,10 +80,11 @@ class PageRenderResult:
     pdf_path: Path
     rendered_page_count: int
     attempts: int
+    overflow_reason: str = ""
 
     @property
     def fits_single_page(self) -> bool:
-        return self.rendered_page_count == 1
+        return self.rendered_page_count == 1 and not self.overflow_reason
 
 
 @dataclass

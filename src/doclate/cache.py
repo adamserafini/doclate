@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 
+from doclate.config import DEFAULT_MODEL
 from doclate.models import DocumentStyleAndGlossary
 
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -35,18 +36,29 @@ def sanitize_stem(stem: str) -> str:
 
 
 class CacheManager:
-    """Manages deterministic cached artifacts for a single input PDF."""
+    """Manages deterministic, model-aware cached artifacts for a single input PDF."""
 
-    def __init__(self, input_pdf: Path, content_hash: str | None = None, root: Path | None = None):
+    def __init__(
+        self,
+        input_pdf: Path,
+        content_hash: str | None = None,
+        model: str = DEFAULT_MODEL,
+        root: Path | None = None,
+    ):
         self.input_pdf = input_pdf
         self.content_hash = content_hash or compute_file_hash(input_pdf)
+        self.model = model
         cache_root = root if root is not None else get_cache_root()
         stem = sanitize_stem(input_pdf.stem)
-        self.cache_dir = cache_root / f"{stem}-{self.content_hash}"
+        model_slug = sanitize_stem(model)
+        self.doc_cache_dir = cache_root / f"{stem}-{self.content_hash}"
+        self.images_dir = self.doc_cache_dir / "images"
+        self.cache_dir = self.doc_cache_dir / "models" / model_slug
         self.pages_dir = self.cache_dir / "pages"
 
     def ensure_dirs(self) -> Path:
         """Create cache directories if they do not exist."""
+        self.images_dir.mkdir(parents=True, exist_ok=True)
         self.pages_dir.mkdir(parents=True, exist_ok=True)
         return self.cache_dir
 
@@ -59,7 +71,7 @@ class CacheManager:
         return self.cache_dir / "shared.css"
 
     def page_image_path(self, page_number: int, dpi: int) -> Path:
-        return self.pages_dir / f"page_{page_number:04d}_{dpi}dpi.png"
+        return self.images_dir / f"page_{page_number:04d}_{dpi}dpi.png"
 
     def page_html_path(self, page_number: int) -> Path:
         return self.pages_dir / f"page_{page_number:04d}.html"

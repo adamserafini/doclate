@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Protocol
 
@@ -43,6 +45,7 @@ class TranslatorProtocol(Protocol):
         page_image_path: Path,
         current_html: str,
         rendered_page_count: int,
+        overflow_reason: str = "",
     ) -> str: ...
 
 
@@ -75,9 +78,14 @@ def run_pipeline(
     """Execute the 5-stage doclate PDF translation pipeline."""
     warnings: list[str] = []
 
-    # Initialize deterministic cache directory
+    # Initialize deterministic, model-aware cache directory
     content_hash = compute_file_hash(config.input_pdf)
-    cache = CacheManager(config.input_pdf, content_hash=content_hash, root=cache_root)
+    cache = CacheManager(
+        config.input_pdf,
+        content_hash=content_hash,
+        model=config.model,
+        root=cache_root,
+    )
     cache.ensure_dirs()
     logger.info("Cache directory: %s", cache.cache_dir)
 
@@ -91,12 +99,19 @@ def run_pipeline(
         )
 
     selected_pages = parse_page_spec(config.pages, doc_info.page_count)
+    refresh_set = (
+        set(parse_page_spec(config.refresh_pages, doc_info.page_count))
+        if config.refresh_pages
+        else set()
+    )
     logger.info(
         "Selected %d of %d page(s): %s",
         len(selected_pages),
         doc_info.page_count,
         selected_pages,
     )
+    if refresh_set:
+        logger.info("Refreshing cached page(s): %s", sorted(refresh_set))
 
     page_images = render_page_images(
         pdf_path=config.input_pdf,
@@ -110,17 +125,19 @@ def run_pipeline(
         load_custom_glossary(config.glossary_path) if config.glossary_path else None
     )
 
-    # Lazy translator creation (only instantiate if we actually need an API call)
+    # Lazy, thread-safe translator creation (only instantiate if we actually need an API call)
     active_translator: TranslatorProtocol | None = translator
+    translator_lock = threading.Lock()
 
     def get_translator() -> TranslatorProtocol:
         nonlocal active_translator
-        if active_translator is None:
-            active_translator = GeminiTranslator(model=config.model)
-        return active_translator
+        with translator_lock:
+            if active_translator is None:
+                active_translator = GeminiTranslator(model=config.model)
+            return active_translator
 
     # Stage 2: Document-wide style & glossary pass
-    refresh_style = config.no_cache and config.pages is None
+    refresh_style = config.no_cache and config.pages is None and config.refresh_pages is None
     style_and_glossary = None if refresh_style else cache.load_style_glossary()
     if style_and_glossary is None:
         logger.info("Stage 2/5: Building document-wide glossary & shared CSS profile...")
@@ -140,18 +157,24 @@ def run_pipeline(
 
     # Stage 3 & 4: Translate each page + render & verify 1:1 page alignment
     page_map = {p.page_number: p for p in doc_info.pages}
-    rendered_pdfs: list[Path] = []
-    overflow_pages: list[int] = []
+    page_pdf_map: dict[int, Path] = {}
+    overflow_map: dict[int, tuple[int, int, str]] = {}
+    pages_to_process: list[int] = []
 
     for page_num in selected_pages:
+        html_path = cache.page_html_path(page_num)
+        pdf_path = cache.page_pdf_path(page_num)
+        force_page = config.no_cache or (page_num in refresh_set)
+        if not force_page and html_path.exists() and pdf_path.exists():
+            logger.info("Page %d/%d: Reusing cached HTML & PDF.", page_num, doc_info.page_count)
+            page_pdf_map[page_num] = pdf_path
+        else:
+            pages_to_process.append(page_num)
+
+    def _process_page(page_num: int) -> tuple[int, Path, bool, int, int, str]:
         page_info = page_map[page_num]
         html_path = cache.page_html_path(page_num)
         pdf_path = cache.page_pdf_path(page_num)
-
-        if not config.no_cache and html_path.exists() and pdf_path.exists():
-            logger.info("Page %d: Reusing cached translated HTML & PDF.", page_num)
-            rendered_pdfs.append(pdf_path)
-            continue
 
         logger.info("Stage 3/5: Translating page %d/%d...", page_num, doc_info.page_count)
         prev_tail = ""
@@ -169,12 +192,19 @@ def run_pipeline(
 
         logger.info("Stage 4/5: Rendering & verifying 1:1 fit for page %d...", page_num)
 
-        def _refit(current_html: str, count: int, _attempt: int, _p: PageInfo = page_info) -> str:
+        def _refit(
+            current_html: str,
+            count: int,
+            _attempt: int,
+            reason: str,
+            _p: PageInfo = page_info,
+        ) -> str:
             return get_translator().refit_page(
                 page=_p,
                 page_image_path=page_images[_p.page_number],
                 current_html=current_html,
                 rendered_page_count=count,
+                overflow_reason=reason,
             )
 
         render_result = render_and_verify_page(
@@ -186,15 +216,48 @@ def run_pipeline(
             max_refit_attempts=config.max_refit_attempts,
             refit_fn=_refit,
         )
+        return (
+            page_num,
+            render_result.pdf_path,
+            render_result.fits_single_page,
+            render_result.rendered_page_count,
+            render_result.attempts,
+            render_result.overflow_reason,
+        )
 
-        if not render_result.fits_single_page:
-            overflow_pages.append(page_num)
-            warnings.append(
-                f"Page {page_num} rendered to {render_result.rendered_page_count} pages "
-                f"after {render_result.attempts} attempts."
-            )
+    workers = max(1, min(config.concurrency, len(pages_to_process))) if pages_to_process else 1
+    if workers > 1:
+        logger.info(
+            "Processing %d page(s) with concurrency=%d (model=%s)...",
+            len(pages_to_process),
+            workers,
+            config.model,
+        )
+        # Initialize translator once before dispatching worker threads
+        get_translator()
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_process_page, num) for num in pages_to_process]
+            for future in as_completed(futures):
+                page_num, pdf_path, fits, rendered_count, attempts, reason = future.result()
+                page_pdf_map[page_num] = pdf_path
+                if not fits:
+                    overflow_map[page_num] = (rendered_count, attempts, reason)
+    else:
+        for page_num in pages_to_process:
+            _, pdf_path, fits, rendered_count, attempts, reason = _process_page(page_num)
+            page_pdf_map[page_num] = pdf_path
+            if not fits:
+                overflow_map[page_num] = (rendered_count, attempts, reason)
 
-        rendered_pdfs.append(render_result.pdf_path)
+    # Preserve strict 1:1 page ordering
+    rendered_pdfs = [page_pdf_map[num] for num in selected_pages]
+    overflow_pages = [num for num in selected_pages if num in overflow_map]
+    for num in overflow_pages:
+        rendered_count, attempts, reason = overflow_map[num]
+        warnings.append(
+            f"Page {num} failed 1:1 fit ({reason or f'{rendered_count} pages'}) "
+            f"after {attempts} attempts."
+        )
 
     # Stage 5: Assemble final English PDF
     logger.info(

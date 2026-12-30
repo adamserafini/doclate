@@ -25,9 +25,15 @@ def test_cache_manager_deterministic_and_roundtrip(tmp_path: Path) -> None:
     pdf_file.write_bytes(b"%PDF-1.4 fake content")
 
     expected_hash = compute_file_hash(pdf_file)
-    cache = CacheManager(pdf_file, root=tmp_path / "cache")
+    cache = CacheManager(pdf_file, model="gemini-4-neon", root=tmp_path / "cache")
 
-    assert cache.cache_dir == tmp_path / "cache" / f"sample_doc-{expected_hash}"
+    assert cache.doc_cache_dir == tmp_path / "cache" / f"sample_doc-{expected_hash}"
+    assert cache.cache_dir == (
+        tmp_path / "cache" / f"sample_doc-{expected_hash}" / "models" / "gemini-4-neon"
+    )
+    assert cache.page_image_path(1, 200) == (
+        tmp_path / "cache" / f"sample_doc-{expected_hash}" / "images" / "page_0001_200dpi.png"
+    )
 
     style = DocumentStyleAndGlossary(
         detected_source_lang="de",
@@ -44,3 +50,9 @@ def test_cache_manager_deterministic_and_roundtrip(tmp_path: Path) -> None:
     cache.save_page_html(1, "<p>Hello</p>")
     assert cache.load_page_html(1) == "<p>Hello</p>"
     assert cache.load_page_html(2) is None
+
+    # A different model shares rendered images but isolates style/glossary & page HTML
+    other_cache = CacheManager(pdf_file, model="gemini-2.5-flash", root=tmp_path / "cache")
+    assert other_cache.page_image_path(1, 200) == cache.page_image_path(1, 200)
+    assert other_cache.load_style_glossary() is None
+    assert other_cache.load_page_html(1) is None

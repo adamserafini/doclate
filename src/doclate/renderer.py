@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import weasyprint
+from weasyprint.formatting_structure import boxes
 
 from doclate.models import PageInfo, PageRenderResult
 
@@ -91,16 +94,147 @@ def build_page_document(
     )
 
 
+_WEASYPRINT_LOCK = threading.Lock()
+_PX_TO_PT = 72.0 / 96.0
+_MIN_FOOTER_GAP_PX = 6.0  # ~4.5pt minimum clearance above the running footer
+
+
+@dataclass(frozen=True)
+class LayoutCheck:
+    """Geometry and pagination check for a rendered WeasyPrint document."""
+
+    rendered_page_count: int
+    overflow_reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.rendered_page_count == 1 and not self.overflow_reason
+
+
+def _iter_boxes(root_box: object, seen: set[int] | None = None):
+    """Yield a WeasyPrint box and all of its descendants (including positioned boxes)."""
+    if seen is None:
+        seen = set()
+    box_id = id(root_box)
+    if box_id in seen:
+        return
+    seen.add(box_id)
+    yield root_box
+    inner = getattr(root_box, "_box", None)
+    if inner is not None:
+        yield from _iter_boxes(inner, seen)
+    for child in getattr(root_box, "children", ()):
+        yield from _iter_boxes(child, seen)
+
+
+def inspect_rendered_layout(
+    document: weasyprint.Document,
+    min_footer_gap_px: float = _MIN_FOOTER_GAP_PX,
+) -> LayoutCheck:
+    """Check whether a rendered WeasyPrint document fits cleanly on 1 page.
+
+    Detects:
+    - Multi-page pagination spill (`len(document.pages) > 1`)
+    - Visual content extending past the bottom edge of page 1
+    - Non-footer content overlapping or encroaching on a bottom footer block
+    """
+    page_count = len(document.pages)
+    if page_count != 1:
+        return LayoutCheck(
+            rendered_page_count=page_count,
+            overflow_reason=f"spilled onto {page_count} rendered pages instead of 1",
+        )
+
+    page = document.pages[0]
+    page_box = getattr(page, "_page_box", None)
+    if page_box is None:
+        return LayoutCheck(rendered_page_count=1)
+
+    # Find the bottom-most footer block in the lower half of the page, if present.
+    footer_candidates: list[boxes.BlockBox] = []
+    for box in _iter_boxes(page_box):
+        if not isinstance(box, boxes.BlockBox):
+            continue
+        el = getattr(box, "element", None)
+        if el is None:
+            continue
+        tag = el.tag.lower() if isinstance(el.tag, str) else ""
+        cls = str(el.get("class", "")).lower()
+        el_id = str(el.get("id", "")).lower()
+        if (
+            ("footer" in cls or "footer" in el_id or tag == "footer")
+            and box.border_box_y() > page.height * 0.5
+        ):
+            footer_candidates.append(box)
+
+    footer_box = max(footer_candidates, key=lambda b: b.border_box_y(), default=None)
+    footer_ids: set[int] = set()
+    footer_top: float | None = None
+    if footer_box is not None:
+        footer_top = footer_box.border_box_y()
+        for fbox in _iter_boxes(footer_box):
+            footer_ids.add(id(fbox))
+
+    max_content_y = 0.0
+    max_any_y = 0.0
+    visual_leaf_types = (boxes.LineBox, boxes.TextBox, boxes.ReplacedBox, boxes.TableRowBox)
+
+    for box in _iter_boxes(page_box):
+        if not isinstance(box, visual_leaf_types):
+            continue
+        y2 = box.border_box_y() + box.border_height()
+        if y2 > max_any_y:
+            max_any_y = y2
+        if id(box) not in footer_ids and y2 > max_content_y:
+            max_content_y = y2
+
+    page_overflow_px = max_any_y - page.height
+    if page_overflow_px > 1.0:
+        overflow_pt = page_overflow_px * _PX_TO_PT
+        return LayoutCheck(
+            rendered_page_count=1,
+            overflow_reason=(
+                f"content extended {overflow_pt:.1f}pt past the bottom edge of the page"
+            ),
+        )
+
+    if footer_top is not None:
+        gap_px = footer_top - max_content_y
+        if gap_px < min_footer_gap_px:
+            overlap_pt = max(0.0, -gap_px) * _PX_TO_PT
+            if gap_px < 0:
+                reason = (
+                    f"body content overlapped the running footer by {overlap_pt:.1f}pt"
+                )
+            else:
+                clearance_pt = gap_px * _PX_TO_PT
+                reason = (
+                    f"body content came within {clearance_pt:.1f}pt of the running footer "
+                    f"(minimum clearance is {min_footer_gap_px * _PX_TO_PT:.1f}pt)"
+                )
+            return LayoutCheck(rendered_page_count=1, overflow_reason=reason)
+
+    return LayoutCheck(rendered_page_count=1)
+
+
+def render_html_to_pdf_with_check(html: str, output_pdf: Path) -> LayoutCheck:
+    """Render an HTML string to a PDF file and run pagination + geometry checks."""
+    output_pdf.parent.mkdir(parents=True, exist_ok=True)
+    # Serialize native Pango/Cairo/Fontconfig rendering for thread safety.
+    with _WEASYPRINT_LOCK:
+        document = weasyprint.HTML(string=html).render()
+        layout_check = inspect_rendered_layout(document)
+        document.write_pdf(target=str(output_pdf))
+        return layout_check
+
+
 def render_html_to_pdf(html: str, output_pdf: Path) -> int:
     """Render an HTML string to a PDF file and return the rendered page count."""
-    output_pdf.parent.mkdir(parents=True, exist_ok=True)
-    document = weasyprint.HTML(string=html).render()
-    document.write_pdf(target=str(output_pdf))
-    return len(document.pages)
+    return render_html_to_pdf_with_check(html, output_pdf).rendered_page_count
 
 
-RefitCallback = Callable[[str, int, int], str]
-"""Callback `(current_html, rendered_page_count, attempt) -> updated_html`."""
+RefitCallback = Callable[[str, int, int, str], str]
+"""Callback `(current_html, rendered_page_count, attempt, overflow_reason) -> updated_html`."""
 
 
 def render_and_verify_page(
@@ -114,14 +248,15 @@ def render_and_verify_page(
 ) -> PageRenderResult:
     """Render a page's HTML and verify that it fits strictly on 1 PDF page.
 
-    If the rendered PDF spills onto multiple pages, progressively tightens typography
-    and/or invokes ``refit_fn`` up to ``max_refit_attempts`` times.
+    If the rendered PDF spills onto multiple pages, extends past the page bottom,
+    or collides with the running footer, progressively tightens typography and/or
+    invokes ``refit_fn`` up to ``max_refit_attempts`` times.
     """
     current_raw_html = strip_markdown_fences(raw_html)
     tighten_scales = [1.0, 0.94, 0.88, 0.82]
 
     attempts = 0
-    rendered_pages = 0
+    layout_check = LayoutCheck(rendered_page_count=0)
 
     for attempt in range(max_refit_attempts + 1):
         attempts = attempt + 1
@@ -129,14 +264,19 @@ def render_and_verify_page(
 
         if attempt > 0 and refit_fn is not None:
             logger.info(
-                "Page %d overflowed (%d pages); requesting refit (attempt %d/%d).",
+                "Page %d layout overflow (%s); requesting refit (attempt %d/%d).",
                 page.page_number,
-                rendered_pages,
+                layout_check.overflow_reason,
                 attempt,
                 max_refit_attempts,
             )
             current_raw_html = strip_markdown_fences(
-                refit_fn(current_raw_html, rendered_pages, attempt)
+                refit_fn(
+                    current_raw_html,
+                    layout_check.rendered_page_count,
+                    attempt,
+                    layout_check.overflow_reason,
+                )
             )
             scale = (
                 1.0
@@ -145,9 +285,9 @@ def render_and_verify_page(
             )
         elif attempt > 0:
             logger.info(
-                "Page %d overflowed (%d pages); tightening CSS scale to %.0f%% (attempt %d/%d).",
+                "Page %d layout overflow (%s); tightening CSS scale to %.0f%% (attempt %d/%d).",
                 page.page_number,
-                rendered_pages,
+                layout_check.overflow_reason,
                 scale * 100,
                 attempt,
                 max_refit_attempts,
@@ -163,15 +303,15 @@ def render_and_verify_page(
         html_output_path.parent.mkdir(parents=True, exist_ok=True)
         html_output_path.write_text(full_html, encoding="utf-8")
 
-        rendered_pages = render_html_to_pdf(full_html, pdf_output_path)
-        if rendered_pages == 1:
+        layout_check = render_html_to_pdf_with_check(full_html, pdf_output_path)
+        if layout_check.ok:
             break
 
-    if rendered_pages != 1:
+    if not layout_check.ok:
         logger.warning(
-            "Page %d still rendered to %d pages after %d attempts.",
+            "Page %d still failed 1:1 fit (%s) after %d attempts.",
             page.page_number,
-            rendered_pages,
+            layout_check.overflow_reason,
             attempts,
         )
 
@@ -179,6 +319,7 @@ def render_and_verify_page(
         page_number=page.page_number,
         html_path=html_output_path,
         pdf_path=pdf_output_path,
-        rendered_page_count=rendered_pages,
+        rendered_page_count=layout_check.rendered_page_count,
         attempts=attempts,
+        overflow_reason=layout_check.overflow_reason,
     )

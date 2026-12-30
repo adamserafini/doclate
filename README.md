@@ -17,16 +17,18 @@ uv run doclate input_ocr.pdf output_en.pdf
 ### Options
 
 - `--pages`: Subset of 1-indexed pages to translate (e.g. `1-5` or `1,3,10-12`) for quick layout/prompt testing
+- `--refresh-pages`: Subset of 1-indexed pages to regenerate ignoring cache while reusing cached pages for the rest of the PDF (e.g. `--refresh-pages 1,15`)
 - `--source-lang`: Source language code (e.g. `de`); auto-detected by default
 - `--target-lang`: Target language code (default: `en`)
-- `--model`: Gemini model ID (default: `gemini-2.5-flash`, or `DOCLATE_MODEL` env var)
+- `--model`: Gemini model ID (default: `gemini-4-neon`, or `DOCLATE_MODEL` env var)
 - `--dpi`: Render resolution for source page images sent to Gemini (default: `200`)
+- `--concurrency`: Number of pages to translate concurrently (default: `5`)
 - `--glossary`: Optional custom term mapping file (`.json`, or `source = target` / TSV text)
 - `--no-cache`: Ignore cached artifacts and re-run selected pages from scratch; pairs with `--pages` (e.g. `--pages 12 --no-cache`)
 - `-v`, `--verbose`: Enable debug logging
 - `--version`: Show version and exit
 
-Intermediate artifacts (glossary, shared stylesheet, rendered source page PNGs, per-page HTML, and rendered PDFs) are stored automatically in `~/.cache/doclate/<pdf-stem>-<content-hash>/` (respecting `$XDG_CACHE_HOME`) and the cache path is printed on each run for easy inspection.
+Intermediate artifacts are stored in a deterministic, model-aware cache under `~/.cache/doclate/<pdf-stem>-<content-hash>/` (respecting `$XDG_CACHE_HOME`): rendered source page PNGs are shared in `images/`, while each model's glossary, shared stylesheet, per-page HTML, and rendered PDFs live under `models/<model>/`. The active cache path is printed on each run for easy inspection.
 
 ---
 

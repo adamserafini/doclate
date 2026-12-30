@@ -179,10 +179,15 @@ class GeminiTranslator:
             "(`@page` already has `margin: 0` and this exact size).\n"
             "- Page box contract: Keep `html, body { margin: 0; padding: 0; }` and wrap the "
             "entire page in a single `<div class=\"page\">` with "
-            f"`width: 100%; height: {page.height_pt:.2f}pt; position: relative;` and the source "
-            "page's visual padding. NEVER put padding on both `body` and `.page`.\n"
+            f"`width: 100%; min-height: {page.height_pt:.2f}pt; height: auto; display: flex; "
+            "flex-direction: column;` and the source page's visual padding. Do NOT set a fixed "
+            "`height` on `.page` and do NOT use `position: absolute` for the footer — use "
+            "`flex: 1 0 auto;` on the body content container and `margin-top: auto;` on the "
+            "footer so body content NEVER collides with the footer and any overflow paginates "
+            "cleanly for detection. NEVER put padding on both `body` and `.page`.\n"
             "- The rendered output MUST fit strictly on ONE single page matching the source layout "
-            "(1:1 page alignment), with any footer clearly visible inside the page bounds.\n"
+            "(1:1 page alignment), with clear breathing room (at least 10pt) between the last "
+            "body element and the running footer.\n"
             "- Faithfully match the source page's visual geometry: outer margins, any extra "
             "left/right indentation of body text relative to headers/letterheads, column widths, "
             "horizontal rules, tables, borders, headings, numbering, exact bold/italic/regular "
@@ -198,7 +203,9 @@ class GeminiTranslator:
             "- Avoid CSS `float` for layout (prefer HTML tables, flexbox, or normal block flow) "
             "so elements never overlap in WeasyPrint.\n"
             "- Preserve exact paragraph boundaries (do not merge or split paragraphs) and "
-            "translate accurately without adding or omitting words.\n"
+            "translate accurately without adding or omitting words. NEVER emit bracketed "
+            "placeholders like `[value]` or `[specification]` — transcribe every exact number, "
+            "unit, and phrase directly from the page image.\n"
             "- Return ONLY valid HTML (either an HTML body fragment or a complete HTML document "
             "with page-specific <style> rules). Do not wrap in explanations.\n"
             "- Shared CSS (loaded BEFORE your page-specific <style> rules):\n"
@@ -232,14 +239,23 @@ class GeminiTranslator:
         page_image_path: Path,
         current_html: str,
         rendered_page_count: int,
+        overflow_reason: str = "",
     ) -> str:
         """Stage 4 helper: Ask Gemini to tighten an overflowing HTML page to fit 1 page."""
+        issue = overflow_reason or (
+            f"overflowed to {rendered_page_count} rendered pages instead of 1"
+        )
         prompt = (
-            f"Page {page.page_number} overflowed to {rendered_page_count} rendered pages instead "
-            f"of 1 page ({page.width_pt:.2f}pt x {page.height_pt:.2f}pt).\n"
-            "Adjust the CSS spacing, margins, padding, line-height, and/or font sizes in the "
-            "HTML below so all translated content fits cleanly onto ONE single page while "
-            "preserving the visual layout and ALL text content.\n"
+            f"Page {page.page_number} failed 1:1 page fit ({issue}) for target page size "
+            f"{page.width_pt:.2f}pt x {page.height_pt:.2f}pt.\n"
+            "Adjust the CSS spacing, top/bottom padding, element margins, table cell padding, "
+            "line-height, and/or font sizes in the HTML below so ALL translated content fits "
+            "cleanly onto ONE single page with at least 10pt of clear whitespace above any "
+            "running footer, while preserving the visual layout and ALL text content.\n"
+            "Also ensure `.page` uses `min-height: "
+            f"{page.height_pt:.2f}pt; height: auto; display: flex; flex-direction: column;` "
+            "with `flex: 1 0 auto;` on the body container and `margin-top: auto;` on the footer "
+            "(never fixed `height` on `.page` or `position: absolute` on the footer).\n"
             "Return ONLY the updated HTML.\n\n"
             f"Current HTML:\n{current_html}"
         )
