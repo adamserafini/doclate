@@ -2,7 +2,31 @@
 
 A reusable Python CLI application that uses the Google Gemini API to translate PDF documents into English while preserving the original layout, tables, formatting, and **1:1 page alignment** so the translated PDF can be compared directly side-by-side with the source document.
 
-> **Status:** Early design / work in progress. This README documents the required input preparation and the planned translation pipeline.
+---
+
+## Usage
+
+Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), WeasyPrint system libraries (`pango`, `cairo`), and a Gemini API key:
+
+```bash
+export GEMINI_API_KEY="your-api-key"
+
+uv run doclate input_ocr.pdf output_en.pdf
+```
+
+### Options
+
+- `--pages`: Subset of 1-indexed pages to translate (e.g. `1-5` or `1,3,10-12`) for quick layout/prompt testing
+- `--source-lang`: Source language code (e.g. `de`); auto-detected by default
+- `--target-lang`: Target language code (default: `en`)
+- `--model`: Gemini model ID (default: `gemini-2.5-flash`, or `DOCLATE_MODEL` env var)
+- `--dpi`: Render resolution for source page images sent to Gemini (default: `200`)
+- `--glossary`: Optional custom term mapping file (`.json`, or `source = target` / TSV text)
+- `--no-cache`: Ignore cached artifacts and re-run selected pages from scratch; pairs with `--pages` (e.g. `--pages 12 --no-cache`)
+- `-v`, `--verbose`: Enable debug logging
+- `--version`: Show version and exit
+
+Intermediate artifacts (glossary, shared stylesheet, rendered source page PNGs, per-page HTML, and rendered PDFs) are stored automatically in `~/.cache/doclate/<pdf-stem>-<content-hash>/` (respecting `$XDG_CACHE_HOME`) and the cache path is printed on each run for easy inspection.
 
 ---
 
@@ -103,26 +127,3 @@ Searchable, deskewed PDF (e.g. ocrmypdf output)
 
 5. **Assemble Final English PDF**
    - Merges the verified individual English pages in order into a single searchable English PDF ready for side-by-side comparison with the source document.
-
----
-
-## Planned Usage
-
-Requires Python and [`uv`](https://docs.astral.sh/uv/), plus a Gemini API key:
-
-```bash
-export GEMINI_API_KEY="your-api-key"
-
-uv run doclate input_ocr.pdf output_en.pdf
-```
-
-Planned options:
-- `--pages` (e.g. `1-5` or `1,3,10-12` — translate a subset of pages for quick layout/prompt testing)
-- `--source-lang` (e.g. `de`, auto-detected by default)
-- `--target-lang` (default: `en`)
-- `--model` (Gemini model ID)
-- `--dpi` (render resolution for page images sent to Gemini)
-- `--glossary` (optional custom term mapping file)
-- `--no-cache` (ignore cached artifacts and re-run selected pages from scratch; pairs with `--pages`, e.g. `--pages 12 --no-cache`)
-
-Intermediate artifacts (glossary, shared stylesheet, per-page HTML and rendered PDFs) are stored automatically in `~/.cache/doclate/<pdf-stem>-<content-hash>/` (or `$XDG_CACHE_HOME/doclate/...`) and the path is printed on each run for easy inspection.
